@@ -753,14 +753,142 @@ spring:
 | `max-wait` | -1（无限等待） | 池耗尽时获取连接的最大等待时间，建议设置正数快速失败 |
 | `time-between-eviction-runs` | 未设置 | 空闲对象回收线程的运行间隔，设置后才会启用回收 |
 
-理解了对象池里放的是什么，才能把参数配对：
+参数本身的含义是清晰的，真正容易误判的是三件事：**池里装的是什么**、**普通命令到底走不走池**、**"阻塞命令"是谁识别出来的**。下面逐个拆开。
 
-* Lettuce 的连接是线程安全、多路复用的；Spring Data Redis 的 `LettuceConnectionFactory` 默认 `shareNativeConnection=true`，普通命令共享一条 `StatefulRedisClusterConnection`，这条连接内部再为每个节点维护一条物理连接；
-* 连接池主要服务于需要独占连接的场景，比如事务（`MULTI`）、发布订阅，以及把 `shareNativeConnection` 设为 `false` 的情况；
-* 在集群模式下，池中的一个对象是 `StatefulRedisClusterConnection`，它本身会向各个节点建立连接。连接数会被放大到「节点数 × 池对象数」的量级，而不是 `max-active: 8` 就等于总共 8 条连接，不同客户端实例还要继续累加；
-* 因此集群模式下不建议盲目调大连接池。Lettuce 单连接已经能通过多路复用支撑较高并发，池主要是为了避免阻塞类命令互相影响。如果应用中只有普通的 `GET`/`SET`，甚至可以考虑关闭连接池，减少连接数；
-* `max-wait` 默认是 -1，池耗尽时会一直阻塞，生产环境建议设为几百毫秒到几秒，让问题尽早暴露；
-* `min-idle` 想生效，必须同时设置正的 `time-between-eviction-runs`，否则空闲连接不会被回收，`min-idle` 也没有意义。
+##### 3.1 池里装的是什么
+
+* 非集群模式下，池对象是 `StatefulRedisConnection`，一条到单个 Redis 的物理连接；
+* 集群模式下，池对象是 `StatefulRedisClusterConnection`，它不是"一条连接"，而是一整套：Lettuce 会按需为集群中访问到的每个节点各建一条物理连接（读、写 intent 分开维护）。所以一个池对象往往对应 N 条物理连接，`max-active: 8` 在 3 主 3 从的集群上会被放大成"最多 8 × 节点数"，再乘以应用实例数；
+* 池也不是只有一个。Spring Data Redis 按**连接类型**分别建池（`LettucePoolingConnectionProvider` 内部是 `Map<Class<?>, GenericObjectPool>`），每个池都套用同一份 `poolConfig`：
+
+| 池的 key（连接类型） | 谁在用 | 与普通命令是否共用 |
+| --- | --- | --- |
+| `StatefulConnection` | 共享连接（默认）+ 阻塞命令/事务/pipeline 的专用连接 | 共用同一个池 |
+| `StatefulRedisPubSubConnection` | `subscribe` / `MessageListener` 订阅 | 独立池 |
+| `StatefulRedisClusterConnection` | 集群级命令（`ClusterCommandExecutor`，如跨节点 `keys()`、`flushDb()`） | 独立池 |
+
+也就是说，`max-active` 是"每种连接类型各自的上限"，不是整个客户端的全局总上限。
+
+##### 3.2 普通命令会不会从池里拿连接
+
+默认不会——准确地说，只在第一次拿一次。
+
+`LettuceConnectionFactory` 的 `shareNativeConnection` 默认为 `true`，Spring Boot 没有暴露对应属性。为 `true` 时的行为是：
+
+1. 第一次真正访问 Redis 时，从池里借一条 `StatefulConnection` 作为共享原生连接并缓存（懒加载，`eagerInitialization` 默认 `false`）；
+2. 之后所有普通命令都复用它，**用完不归还，一直占用到 `LettuceConnectionFactory` 销毁**；
+3. 每次命令拿到的 `LettuceConnection` 只是轻量的壳，内部的 sync/async 视图都指向同一条共享连接。
+
+```text
+shareNativeConnection=true（默认）
+
+首次 GET：
+  RedisTemplate
+    └─ LettuceConnectionFactory#getConnection()
+         └─ SharedConnection#getConnection()
+              └─ connectionProvider.getConnection(StatefulConnection.class)
+                   └─ pool.borrowObject()      ← 只有这一次经过连接池
+                        └─ 缓存为 shared connection
+
+之后的 GET/SET：
+  RedisTemplate → LettuceConnection → shared connection → 目标节点
+```
+
+因为这条共享连接长期被占用，它不会被算作"空闲对象"，`max-idle`、`min-idle` 对它都不起作用，池里实际可用的名额也永远少一个。
+
+如果确实需要每条命令都从池里借，只能关掉共享连接（Boot 没有对应属性，需要改 Bean）：
+
+```java
+@Bean
+static BeanPostProcessor shareNativeConnectionDisabler() {
+    return new BeanPostProcessor() {
+        @Override
+        public Object postProcessAfterInitialization(Object bean, String beanName) {
+            if (bean instanceof LettuceConnectionFactory factory) {
+                // 关闭共享原生连接，普通命令也会走连接池
+                factory.setShareNativeConnection(false);
+                // 共享连接默认不校验，关掉共享后顺便打开校验
+                factory.setValidateConnection(true);
+            }
+            return bean;
+        }
+    };
+}
+```
+
+代价是每次操作都要借一次、还一次（一次 `RedisTemplate` 调用对应一个 `LettuceConnection`，它内部的多条命令会复用同一次借到的连接；集群模式下每次借到的仍是一整套覆盖所有节点的集群连接），池竞争与连接创建开销都会上升。除非应用里阻塞命令非常多，或者需要每条命令独立的连接状态（`SELECT` 切库、`CLIENT SETNAME` 之类），一般不建议关。
+
+##### 3.3 哪些操作才会真正经过连接池
+
+| 操作 | 使用哪条连接 | 是否经过连接池 |
+| --- | --- | --- |
+| `get`/`set`/`hset`/`incr` 等普通命令 | 共享连接 | 否（首次借出一条后长期占用） |
+| `opsForList().leftPop(key, timeout, unit)`（BLPOP）、`rightPop(key, timeout, unit)`（BRPOP）、`rightPopAndLeftPush(key, destKey, timeout, unit)`（BRPOPLPUSH） | 专用连接 | 是，每个调用借一条，`close()` 时归还 |
+| `opsForZSet().popMin(key, timeout, unit)`（BZPOPMIN）、阻塞版 `popMax` | 专用连接 | 是 |
+| 带 `block(...)` 的 `opsForStream().read(...)`、`xReadGroup` | 专用连接 | 是 |
+| `SessionCallback` 中的事务（`MULTI`/`EXEC`）、`connection.watch(...)` | 专用连接 | 是 |
+| `RedisTemplate.executePipelined(...)` | 专用连接 | 是 |
+| `convertAndSend`（`PUBLISH`） | 共享连接 | 否 |
+| `MessageListener` 订阅（`SUBSCRIBE`/`PSUBSCRIBE`） | 专用连接（pub/sub 独立池） | 是 |
+| 跨节点集群命令（`keys()`、`flushDb()`） | `ClusterCommandExecutor` 的连接（独立池） | 是 |
+| `connection.execute("BLPOP", ...)` 这类原生命令 | 共享连接 | 否 |
+
+结论很直接：只做普通 `GET`/`SET` 的应用，连接池基本是"闲置"的，`max-active` 调大没有任何收益；池相关参数只对表中后几类操作有意义。
+
+##### 3.4 "阻塞命令"不是 Spring Boot 识别的
+
+Spring Boot 在这条链路上只负责装配：
+
+* 读 `spring.data.redis.lettuce.pool.*`，由 `isPoolEnabled()` 判断开关（显式 `enabled`，否则看 classpath 上有没有 `commons-pool2`），生成 `LettucePoolingClientConfiguration` 交给 `LettuceConnectionFactory`；
+* 它不知道命令是什么，也不判断命令是否阻塞。
+
+真正的区分写死在 Spring Data Redis 的实现里：
+
+* `LettuceConnection#getAsyncConnection()` 决定默认走哪条连接：`isQueueing()`（`MULTI` 事务）或 `isPipelined()`（pipeline）为 `true` 时返回专用连接，否则返回共享连接；
+* 阻塞语义的方法在自己的实现里显式借用专用连接，例如 `LettuceListCommands#bLPop` 调用的是 `connection.invoke(connection.getAsyncDedicatedConnection())`，`bRPop`、`bRPopLPush`、`bZPopMin` 以及设置了 `block(...)` 的 `xRead`/`xReadGroup` 都是同样的写法；
+* 订阅走 `LettuceConnectionProvider.getConnection(StatefulRedisPubSubConnection.class)`，发布走普通路径。
+
+所以判定依据是**你调用的方法**，而不是命令名。绕过 API 直接发原生命令时，就没有这层识别了：
+
+```java
+// 仍然走共享连接，不会借用专用连接
+redisTemplate.execute((RedisCallback<Object>) connection ->
+        connection.execute("BLPOP", "my-list".getBytes(), "30".getBytes()));
+```
+
+这种行为放在共享连接上是有代价的：Redis 对单条连接是按顺序处理的，`BLPOP` 阻塞期间，该连接上后续所有命令的响应都要排在它后面，普通命令会被一起拖住；同时 `spring.data.redis.timeout`（命令超时）也会作用在它上面，阻塞时长超过命令超时就变成 `RedisCommandTimeoutException`。需要等待的阻塞命令，请使用 `ListOperations`/`ZSetOperations`/`StreamOperations` 提供的阻塞方法，让 Spring Data Redis 帮你换到专用连接上。
+
+##### 3.5 阻塞命令为什么必须用独立连接
+
+* 原因就是上一条：一条连接上的命令是串行的，阻塞命令没返回之前，这条连接不能给别人用；共享连接一旦被阻塞，整个应用的 Redis 调用都会排队；
+* 专用连接在 `LettuceConnection#close()` 时归还（`LettucePoolingConnectionProvider#release` → `pool.returnObject`），归还前如果还挂着未结束的 `MULTI`，会先 `discard`；
+* 每个并发阻塞调用独占一条连接，所以 `max-active` 至少要覆盖"同时进行的阻塞操作数"。超出时，多出来的线程会在 `max-wait` 内等池，等不到就抛 `PoolException`（最终表现为 `RedisConnectionFailureException`）；
+* 也正因为"每次调用借一条"，阻塞命令的并发度、连接数、池容量三者是直接挂钩的，和普通命令的 QPS 无关。
+
+##### 3.6 参数怎么配对
+
+* **`max-wait` 建议设置正数**：默认 `-1` 表示无限等待，池耗尽时请求会一直卡在 `borrowObject()` 上，投递线程也会被拖死；几百毫秒到几秒即可，让问题尽早暴露。
+* **`max-active` 不要设成 1**：共享连接已经占掉一个名额，剩下名额为 0 时，任何阻塞命令/事务都会永久等待（配合 `max-wait=-1`）。
+* **`max-active` 按"并发阻塞操作数"估**，不是按 QPS。Lettuce 普通命令靠多路复用，QPS 再高也不需要更多连接。
+* **`min-idle` 必须搭配正的 `time-between-eviction-runs`**：没有空闲回收线程，`min-idle` 不会补齐，空闲连接也不会被淘汰。
+* **`max-idle` 不要大于 `max-active`**，否则多余的空闲对象永远不会被保留，配置没有意义。
+* **集群模式下别按 Jedis 的直觉调大**：池中一个对象就是一整套到各节点的连接，`max-active: 8` 在 3 节点集群上已经是十几到二十几条物理连接，再乘实例数。普通命令场景甚至可以 `enabled: false`，直接减少连接数。
+* **`shareNativeConnection` 保持默认 `true`**，只有明确需要"每次操作独立连接"时才关闭；关闭后池的容量需求会明显上升（每次操作都占一次名额，且每次操作结束才归还）。
+* 需要连接可用性校验时可以 `factory.setValidateConnection(true)`：共享连接默认不校验，网络抖动后可能第一条命令才失败。
+
+##### 3.7 怎么验证池有没有生效
+
+* 看连接数就能分辨：
+
+```bash
+# 并发执行大量普通命令，单个节点上的客户端连接数基本不变（共享连接）
+docker compose exec redis-6381 redis-cli -a 123456 client list | wc -l
+
+# 同时发起 10 个阻塞调用（如 leftPop(key, 30, SECONDS)），会立刻多出 10 条专用连接
+```
+
+* 把 `max-active` 临时改成 2，再并发 10 个阻塞调用：普通命令依旧正常，阻塞调用会陆续抛 `PoolException`/`RedisConnectionFailureException` —— 这正好证明池只作用于阻塞/事务等专用连接路径。
+* 池本身的日志很少（只在归还异常、销毁时发现"未归还连接"才 WARN），所以日常排查还是以连接数、`PoolException` 和 `max-wait` 超时为主。
 
 #### 4. 拓扑刷新机制
 
@@ -948,5 +1076,6 @@ spring:
 * **自适应刷新建议始终开启**，它是故障转移、槽位迁移后客户端快速收敛的主要手段；
 * **周期刷新作为兜底**，按集群规模和客户端数量选择 30 秒到 5 分钟，不建议过短；
 * **连接池不是越大越好**。Lettuce 依靠多路复用，普通命令共享连接；集群模式下池中的一个对象对应一整套到各节点的连接，`max-active` 会被放大到每个节点上；
+* **连接池只对需要独占连接的操作生效**（阻塞命令、事务、pipeline、订阅），普通命令走共享连接、不经过池；决定 `max-active` 下限的是并发阻塞操作数，而不是普通命令的 QPS；
 * **`max-wait` 要设置正数**，避免池耗尽时请求无限阻塞；
 * **`max-redirects` 不宜过大**，3~5 次足够；频繁重定向说明拓扑或集群本身有问题，应该通过监控和日志排查，而不是靠加大重试次数掩盖。
