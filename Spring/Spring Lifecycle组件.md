@@ -115,12 +115,16 @@ servlet容器的启动和关闭就是通过SmartLifecycle来实现的
 
 用于正常启动和关闭servlet容器
 
+注册时机：`ServletWebServerApplicationContext.createWebServer()`
+
 #### WebServerGracefulShutdownLifecycle
 
 用于优雅停机，和`WebServerStartStopLifecycle`搭配使用。
 
-* 开启优雅停机属性才会将它注册到Spring容器中, `server.shutdown=graceful`
+注册时机：`ServletWebServerApplicationContext.createWebServer()`
+
+* 开启优雅停机属性后(`server.shutdown=graceful`)，在创建`WebServer`时会设置`gracefulShutdown`属性，否则就是null。
 
 * 它的phase比`WebServerStartStopLifecycle`的大，因此它的start方法会比`WebServerStartStopLifecycle`晚执行，stop方法执行顺序则先于`WebServerStartStopLifecycle`
 
-* 它最终会启动一个异步线程去关闭servlet容器的Connector，这样servlet容器就会停止处理新的请求，然后循环等待现有请求执行完毕(通过判断正在执行的请求数是否等于0)。当所有请求执行完毕后，会执行Spring传入的callback，将CountDownLatch计数减1，Spring便可以执行下一个phase下的`SmartLifecycle`，当然了如果所有请求迟迟没有结束，Spring也只会最多等待`spring.lifecycle.timeout-per-shutdown-phase`秒(其实就是调用CountDownLatch的await)，当Spring执行下一个phase下的`SmartLifecycle`时，`WebServerStartStopLifecycle`的stop方法就会执行了，同时会修改`WebServerGracefulShutdownLifecycle`循环的标记，这样子即便等待所有请求执行完成这个条件没有满足，也能终止循环，终止这个异步线程。
+* 它会调用`webServer.shutDownGracefully`方法，如果`webServer`不存在`gracefulShutdown`，则直接结束，否则接着调用`gracefulShutdown.shutDownGracefully`方法启动一个异步线程去关闭servlet容器的Connector，这样servlet容器就会停止处理新的请求，然后循环等待现有请求执行完毕(通过判断正在执行的请求数是否等于0)。当所有请求执行完毕后，会执行Spring传入的callback，将CountDownLatch计数减1，Spring便可以执行下一个phase下的`SmartLifecycle`，当然了如果所有请求迟迟没有结束，Spring也只会最多等待`spring.lifecycle.timeout-per-shutdown-phase`秒(其实就是调用CountDownLatch的await)，当Spring执行下一个phase下的`SmartLifecycle`时，`WebServerStartStopLifecycle`的stop方法就会执行了，同时会修改`GracefulShutdown`中循环的标记变量(`aborted`)，这样子即便等待所有请求执行完成这个条件没有满足，也能终止循环，终止这个异步线程。
