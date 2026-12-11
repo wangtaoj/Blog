@@ -231,8 +231,8 @@ public interface LettuceConnectionProvider {
 
 | 实现 | 行为 |
 | --- | --- |
-| `StandaloneConnectionProvider` | `RedisClient.connect(codec)` / `connectPubSub(codec)` |
-| `ClusterConnectionProvider` | `RedisClusterClient.connectAsync(codec)` / `connectPubSubAsync(codec)`，首次还会初始化 `Partitions` |
+| `StandaloneConnectionProvider` | `RedisClient.connect(codec)` / `connectPubSub(codec)`，适用于单机以及哨兵模式 |
+| `ClusterConnectionProvider` | `RedisClusterClient.connectAsync(codec)` / `connectPubSubAsync(codec)`，首次还会初始化 `Partitions`，适用于集群模式 |
 | `LettucePoolingConnectionProvider` | 装饰器：把上面两种包进 commons-pool2，按连接类型分池，`release` 变成 `pool.returnObject` |
 
 `LettucePoolingConnectionProvider` 的池是 `Map<Class<?>, GenericObjectPool<StatefulConnection<?, ?>>>`：普通连接、pub/sub、集群级连接各用各的池，各自套用同一份 `poolConfig`。
@@ -240,6 +240,8 @@ public interface LettuceConnectionProvider {
 需要强调的是：**只有需要"专用连接"的路径才会调用 `getConnection`**（共享连接只在首次调用一次）。`release` 的语义也因实现而异：无池时关闭连接，有池时归还。第三部分会反复用到这个类。
 
 #### 2.8 RedisClient 与 RedisClusterClient
+
+Lettuce中的类，单机模式和哨兵模式使用`RedisClient`，集群模式使用`RedisClusterClient`。
 
 **职责**：Lettuce 的客户端门面。它们持有 `ClientResources`（Netty EventLoopGroup、计算线程池、DNS 解析、命令延迟统计等），是"重资源"。
 
@@ -254,6 +256,8 @@ public interface LettuceConnectionProvider {
 * `connect/connectAsync`：每次返回一个新的 `StatefulRedisClusterConnection`，连接内部再按节点建物理连接。
 
 #### 2.9 StatefulRedisConnection 与 StatefulRedisClusterConnection
+
+Lettuce中的类，单机模式和哨兵模式使用`StatefulRedisConnection`发送命令，集群模式则使用`StatefulRedisClusterConnection`发送命令。通过`RedisClient`或者`RedisClusterClient`来获取。
 
 **职责**：Lettuce 的原生连接，真正承载命令和响应。
 
@@ -279,7 +283,7 @@ Spring Data Redis 里所谓的"shared connection"，就是工厂持有的一个 
 
 **是否走连接池，只影响第三层**。`RedisTemplate` 和 `RedisConnection` 的行为在有无池时完全一样。
 
-为了便于对照，下面以集群 + Spring Boot 自动装配的 `LettuceConnectionFactory` 为例，单机路径只是把 `LettuceClusterConnection` 换成 `LettuceConnection`、`ClusterConnectionProvider` 换成 `StandaloneConnectionProvider`。
+为了便于对照，下面以集群 + Spring Boot 自动装配的 `LettuceConnectionFactory` 为例，单机或者哨兵路径只是把 `LettuceClusterConnection` 换成 `LettuceConnection`、`ClusterConnectionProvider` 换成 `StandaloneConnectionProvider`。
 
 #### 3.2 普通命令（GET）
 
