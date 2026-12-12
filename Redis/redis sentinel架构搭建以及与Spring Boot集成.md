@@ -1357,24 +1357,50 @@ Redis 主节点
 
 **情况一：应用没有配置 `read-from`（默认）**
 
-客户端走的是「查询一次主节点 + 普通连接」的路径：
+客户端走的是「连接/重连时查询主节点 + 普通连接」的路径。平时命令直接发到主节点，连接上不订阅哨兵事件。
 
-1. 主节点挂掉，TCP 连接断开；
-2. Lettuce 的 `ConnectionWatchdog` 触发自动重连；
-3. 重连时会重新执行 `socketAddressSupplier`，再次向哨兵查询主节点地址；
+主节点故障后客户端能切换，通常有两个触发源：
+
+1. 主节点进程真的挂了，TCP 连接断开；
+2. 旧主节点还活着，但 Sentinel 在把它降级为从节点时，并不是只发一条 `SLAVEOF`，而是发一个事务：
+
+```text
+MULTI
+SLAVEOF <new_master> <port>
+CONFIG REWRITE
+CLIENT KILL TYPE normal
+CLIENT KILL TYPE pubsub
+EXEC
+```
+
+其中 `CLIENT KILL` 会主动踢掉旧主节点上的普通客户端和 Pub/Sub 客户端，迫使它们重连并重新查询主节点（Redis 源码注释称之为 ask-master-on-reconnection 协议）；另外，`SLAVEOF` 本身也会断开阻塞在 `BLPOP`/`BRPOP` 上的客户端。因此即使旧主没有宕机，已经建立的连接也会被断开。
+
+两条路径最终都落到 `ConnectionWatchdog`：
+
+1. 连接进入 `channelInactive`；
+2. `ConnectionWatchdog` 触发自动重连；
+3. 重连时重新执行 `socketAddressSupplier`，再次向哨兵查询主节点地址；
 4. 拿到新主节点地址后建立新连接；
 5. 断线期间命令的处置取决于 `DisconnectedBehavior`：
    - `DEFAULT`：自动重连开启时接受（缓冲）命令；
    - `REJECT_COMMANDS`：立即拒绝，交给上层重试；
    - `ACCEPT_COMMANDS`：始终接受，风险较高。
 
-这里有一个容易被忽略的边界：如果旧主节点没有真正宕机，只是和哨兵网络隔离，那么它可能仍然接受应用连接。此时哨兵已经把从节点提升为新主节点，旧主节点上的写命令会返回：
+`ConnectionWatchdog` 的重连是按物理连接独立进行的：共享连接、Pub/Sub 连接、连接池里的每条连接都会各自重新向哨兵查询一次主节点地址。连接池较大时，故障转移瞬间会对哨兵产生多次查询，这是正常现象。
+
+这里有两个容易被忽略的边界。
+
+**旧主与哨兵网络隔离，但客户端仍能连上旧主。** 哨兵既发不出 `SLAVEOF`，也发不出 `CLIENT KILL`，旧主会继续以主节点身份接受写入。此时哨兵已经在别处提升了新主节点，旧主上的写命令不会报错，却会在分区恢复、旧主被降级后丢失——这是典型的脑裂场景。
+
+**旧主被 Sentinel 以外的方式降级。** 例如运维人员手工执行 `REPLICAOF`，只会触发 Redis 自己的降级逻辑，不会附带 Sentinel 的 `CLIENT KILL`。此时旧主上的 TCP 连接仍然存活，写命令会返回：
 
 ```text
 READONLY You can't write against a read only replica
 ```
 
-普通连接不会因为这条错误自动切换，因为 TCP 连接本身还是活的。应用需要识别 `READONLY` 并重试，或者改用下面的 `MasterReplica` 路径。
+普通连接不会因为这条错误自动切换；单纯重试同一条共享连接仍然会打到旧节点，需要主动让连接重建（例如调用 `LettuceConnectionFactory#resetConnection()`），或者改用下面的 `MasterReplica` 路径。
+
+如果 Sentinel 使用的 ACL 用户缺少 `+client|kill` 等权限，整个 `MULTI/EXEC` 会被 Redis 拒绝，旧主同样不会被降级，表现与网络隔离类似。
 
 **情况二：配置了 `read-from`，走 `MasterReplica` 路径**
 
