@@ -704,9 +704,9 @@ spring:
     redis:
       client-type: lettuce
       password: 123456
-      # lettuce默认是10秒
+      # 建立tcp连接的超时时间, lettuce默认是10秒
       connect-timeout: 3s
-      # lettuce默认是1分钟, 需要注意
+      # 同步模式的命令超时时间, lettuce默认是1分钟, 需要注意
       timeout: 5s
       cluster:
         # 种子节点，至少配置一个，不需要写全
@@ -740,7 +740,9 @@ spring:
           max-active: 20
           max-idle: 10
           min-idle: 5
+          # 获取连接的最大等待时间
           max-wait: 3000
+          # 空闲对象回收线程的运行间隔, 不设置min-idle参数无效
           time-between-eviction-runs: 30s
 ```
 
@@ -1173,28 +1175,34 @@ spring:
   data:
     redis:
       client-type: lettuce
-      connect-timeout: 3000
-      timeout: 5000
       cluster:
-        nodes:
-          - host.docker.internal:6381
-          - host.docker.internal:6382
-          - host.docker.internal:6383
-        max-redirects: 3
+        nodes: 127.0.0.1:6381,127.0.0.1:6382,127.0.0.1:6383,127.0.0.1:6384,127.0.0.1:6385,127.0.0.1:6386
+      password: 123456
+      # 建立tcp连接的超时时间, lettuce默认是10秒
+      connect-timeout: 3s
+      # 同步模式的命令超时时间, lettuce默认是1分钟, 需要注意
+      timeout: 5s
       lettuce:
+        cluster:
+          refresh:
+          # 自适应刷新
+          adaptive: true
+          # 周期刷新
+          period: 60s
+          # 向当前已知的所有节点查询拓扑，再按照多数派等策略选出一份一致的视图
+          dynamic-refresh-sources: true
         pool:
           enabled: true
           max-active: 20
           max-idle: 10
           min-idle: 5
+          # 获取连接的最大等待时间
           max-wait: 3000
+          # 空闲对象回收线程的运行间隔, 不设置min-idle参数无效
           time-between-eviction-runs: 30s
-        cluster:
-          refresh:
-            adaptive: true
-            period: 60s
-            dynamic-refresh-sources: true
 ```
+
+再通过Java配置来设置`KeepAlive`以及`TcpUserTimeout`参数。
 
 核心结论：
 
