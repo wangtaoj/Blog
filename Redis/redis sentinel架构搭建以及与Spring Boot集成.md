@@ -1094,9 +1094,9 @@ spring:
       database: 0
       # Redis 数据节点的密码
       password: 123456
-      # lettuce默认是10秒
+      # 建立tcp连接的超时时间, lettuce默认是10秒
       connect-timeout: 3s
-      # lettuce默认是1分钟, 需要注意
+      # 同步模式的命令超时时间, lettuce默认是1分钟, 需要注意
       timeout: 5s
 
       sentinel:
@@ -1112,14 +1112,17 @@ spring:
 
       lettuce:
         shutdown-timeout: 200ms
-        # 需要读从节点时再打开；打开后会启用 Lettuce 的 MasterReplica 拓扑刷新
-        # read-from: REPLICA_PREFERRED
+        # 读操作也从主节点读取, 可设置读从节点, 打开后会启用 Lettuce 的 MasterReplica 拓扑刷新
+        # Spring Boot 3.5.x才支持通过application.yml进行配置
+        # read-from: UPSTREAM
         pool:
           enabled: true
           max-active: 20
           max-idle: 10
           min-idle: 5
+          # 获取连接的最大等待时间
           max-wait: 3000
+          # 空闲对象回收线程的运行间隔, 不设置min-idle参数无效
           time-between-eviction-runs: 30s
 ```
 
@@ -1132,19 +1135,19 @@ spring:
 | `password` | Redis 数据节点的密码，对应 `requirepass` |
 | `sentinel.password` | 哨兵自身的密码；哨兵没有配 `requirepass` 时不要填 |
 | `timeout` | 建议显式设置，避免故障转移期间命令长时间阻塞 |
-| `read-from` | 默认不配置，所有读写都走主节点；配置后启用读写分离和哨兵事件监听 |
+| `read-from` | 默认不配置，所有读写都走主节点；只有显示设置后才会启用 Lettuce 的 MasterReplica 拓扑刷新，读写分离和哨兵事件监听 |
 
-`read-from` ：从Spring Boot 3.5.0才支持从application.yml文件中配置
+`read-from`：从 Spring Boot 3.5.0 才支持从 application.yml 中配置；低于 3.5 的版本可以用 Java 配置设置，见 3.3。
 
 | 配置值（支持短横线或大写） | 别名 / 旧称                 | 读取路由策略说明                                             |
 | -------------------------- | --------------------------- | ------------------------------------------------------------ |
-| **`upstream`**             | `master`（旧称，仍兼容）    | **默认值**。仅从当前主节点（Master）读取，保证强一致性。     |
-| **`upstream-preferred`**   | `master-preferred`          | 优先从主节点读取；仅当主节点不可用时，才降级从从节点读取。   |
-| **`replica`**              | `slave`（已废弃）           | 仅从从节点（Replica）读取；若无可用从节点则读取报错。        |
-| **`replica-preferred`**    | `slave-preferred`（已废弃） | **最常用读写分离策略**。优先从从节点读取；若没有可用的从节点，则回退到主节点读取。 |
-| **`any`**                  | 无                          | 从集群或主从拓扑中的**任意节点**（包括主节点和从节点）读取。 |
-| **`any-replica`**          | 无                          | 从集群或主从拓扑中的**任意从节点**读取。                     |
-| **`lowest-latency`**       | `nearest`（别名）           | 根据拓扑刷新时的延迟统计，从**网络延迟最低的节点**（主或从）读取。 |
+| **`UPSTREAM`**             | `master`（旧称，仍兼容）    | **默认值**。仅从当前主节点（Master）读取，保证强一致性。     |
+| **``UPSTREAM_PREFERRED``** | `master-preferred`          | 优先从主节点读取；仅当主节点不可用时，才降级从从节点读取。   |
+| **`REPLICA`**              | `slave`（已废弃）           | 仅从从节点（Replica）读取；若无可用从节点则读取报错。        |
+| **`REPLICA_PREFERRED`**    | `slave-preferred`（已废弃） | **最常用读写分离策略**。优先从从节点读取；若没有可用的从节点，则回退到主节点读取。 |
+| **`ANY`**                  | 无                          | 从集群或主从拓扑中的**任意节点**（包括主节点和从节点）读取。 |
+| **`ANY_REPLICA`**          | 无                          | 从集群或主从拓扑中的**任意从节点**读取。                     |
+| **`LOWEST_LATENCY`**       | `nearest`（别名）           | 根据拓扑刷新时的延迟统计，从**网络延迟最低的节点**（主或从）读取。 |
 
 #### 3.3 Java 配置
 
@@ -1184,23 +1187,34 @@ public LettuceClientConfigurationBuilderCustomizer lettuceCustomizer() {
 
 注意：在 `LettuceClientConfigurationBuilderCustomizer` 里直接设置 `clientOptions` 会覆盖 Spring Boot 已经根据 `connect-timeout` 构建好的选项，需要自行补齐；3.4+ 优先使用 `LettuceClientOptionsBuilderCustomizer`。
 
-如果不想用 YAML，也可以直接声明 `RedisConnectionFactory`：
+**低于 3.5 的版本：用 Java 配置设置 `read-from`**
+
+`read-from` 属于 `LettuceClientConfiguration`，不属于 `ClientOptions`，所以不能用 `LettuceClientOptionsBuilderCustomizer` 设置。Spring Boot 3.5.0 之前，可以注册 `LettuceClientConfigurationBuilderCustomizer`：
 
 ```java
-@Bean
-public RedisConnectionFactory redisConnectionFactory() {
-    RedisSentinelConfiguration configuration = new RedisSentinelConfiguration()
-            .master("mymaster")
-            .sentinel("127.0.0.1", 26379)
-            .sentinel("127.0.0.1", 26380)
-            .sentinel("127.0.0.1", 26381);
+import io.lettuce.core.ReadFrom;
+import org.springframework.boot.autoconfigure.data.redis.LettuceClientConfigurationBuilderCustomizer;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 
-    configuration.setPassword(RedisPassword.of("123456"));
-    return new LettuceConnectionFactory(configuration);
+@Configuration
+public class RedisReadFromConfig {
+
+    @Bean
+    public LettuceClientConfigurationBuilderCustomizer readFromCustomizer() {
+        return builder -> builder.readFrom(ReadFrom.UPSTREAM);
+    }
 }
 ```
 
-声明了自己的 `RedisConnectionFactory` 后，Spring Boot 的 Redis 自动配置会退让，后面的 `StringRedisTemplate` 会使用这个工厂。
+这段配置在 Spring Boot 2.x 和 3.0~3.4 都可以用（Spring Boot 2.x 的 YAML 前缀是 `spring.redis`，3.x 是 `spring.data.redis`）。效果与 3.5.0+ 在 YAML 里配置 `spring.data.redis.lettuce.read-from` 相同：Spring Data Redis 会改走 Lettuce 的 `MasterReplica` 路径，启用 `SentinelTopologyRefresh`，读命令按 `ReadFrom` 策略路由。
+
+几个注意点：
+
+- `ReadFrom` 的常量与 YAML 取值对应：`UPSTREAM`、`UPSTREAM_PREFERRED`、`REPLICA`、`REPLICA_PREFERRED`、`ANY`、`ANY_REPLICA`、`LOWEST_LATENCY`。
+- 只增加 `readFrom` 不会影响 Spring Boot 已经根据 YAML 构建好的超时、连接池等设置。
+- 3.5.0+ 如果同时在 YAML 和 Java 里配置，YAML 先应用、customizer 后执行，最终以 Java 配置为准。
+- 如果只是想让读写都走主节点、同时让客户端订阅哨兵事件，可以设置为 `ReadFrom.UPSTREAM`。只要 `readFrom` 非空，Spring Data Redis 就会走 `MasterReplica` 路径。
 
 #### 3.4 最小验证代码
 
@@ -1468,16 +1482,59 @@ Resolved Master mymaster SocketAddress redis-master:6379 to /127.0.0.1:6379
 | `Cannot determine topology from ...` | `MasterReplica` 路径下哨兵没有返回可用节点 | 检查 `SENTINEL MASTER` / `SENTINEL REPLICAS` |
 | 故障转移后一直报连接超时 | 客户端缓存了旧地址且没有触发重连 | 检查 `timeout`、重连配置和应用重试逻辑 |
 
-#### 3.9 生产建议
+#### 3.9 推荐配置与小结
+
+生产环境可以先用这样一套配置：
+
+```yml
+spring:
+  redis:
+    database: 0
+    # Redis 数据节点的密码
+    password: 123456
+    # 建立tcp连接的超时时间, lettuce默认是10秒
+    connect-timeout: 3s
+    # 同步模式的命令超时时间, lettuce默认是1分钟, 需要注意
+    timeout: 5s
+
+    sentinel:
+      # 必须和 sentinel monitor 里的名字完全一致
+      master: mymaster
+      # 哨兵地址列表，不是 Redis 节点地址
+      nodes:
+        - 127.0.0.1:26379
+        - 127.0.0.1:26380
+        - 127.0.0.1:26381
+      # 如果哨兵本身也配置了 requirepass，需要单独设置
+      password: 123456
+
+    lettuce:
+      shutdown-timeout: 200ms
+      # 读操作也从主节点读取, 可设置读从节点, 打开后会启用 Lettuce 的 MasterReplica 拓扑刷新
+      # Spring Boot 3.5.x才支持通过application.yml进行配置
+      # read-from: UPSTREAM
+      pool:
+        enabled: true
+        max-active: 20
+        max-idle: 10
+        min-idle: 5
+        # 获取连接的最大等待时间
+        max-wait: 3000
+        # 空闲对象回收线程的运行间隔, 不设置min-idle参数无效
+        time-between-eviction-runs: 30s
+```
+
+再通过Java配置来设置`KeepAlive`以及`TcpUserTimeout`参数。若Spring Boot版本低于3.5，再使用Java配置设置`read-from`参数来开启Lettuce 的 MasterReplica 拓扑刷新以及哨兵事件监听。
 
 - 哨兵至少 3 个，最好 5 个，部署在不同机器、不同机架，避免和主节点一起故障。
 - `quorum` 设为「多数」，例如 3 个哨兵设 2，5 个哨兵设 3；`quorum` 不是越大越好，要保证部分节点故障后仍能达成。
 - 哨兵和 Redis 都开启密码或 ACL；不要把哨兵端口直接暴露到公网。
-- 监控哨兵的 `+sdown`、`+odown`、`+switch-master` 事件，定期做故障演练。
+- 配置read-from参数监控哨兵的 `+sdown`、`+odown`、`+switch-master` 事件，定期做故障演练。
 - 应用侧配置多个哨兵地址、短超时、有限重试和幂等写；对延迟敏感的读可以考虑 `REPLICA_PREFERRED`，但接受复制延迟。
 - Sentinel 适合单分片的高可用；数据量大、需要水平扩展时使用 Redis Cluster。两者解决的是不同问题。
 - 挂载配置目录并保留配置改写能力；否则故障转移后的拓扑无法持久化，重启会回到旧配置。
+- **长连接场景建议开启 TCP keepalive 与 `TCP_USER_TIMEOUT`**：前者探测空闲连接是否存活，后者限制未确认数据的等待时间；`TcpUserTimeoutOptions` 需要 Lettuce 6.2.7+（Boot 2.7.18 需手动升级），且仅在 epoll/io_uring 上生效。
 
 ### 总结
 
-Sentinel 的核心价值不是「让 Redis 不丢数据」，而是「在主节点故障时，让系统自动恢复可写，并把新地址告诉客户端」。把复制延迟、分区期间的写入丢失和客户端重试这几件事想清楚，才算真正用好了哨兵。
+Sentinel 的核心价值不是让 Redis 不丢数据，而是在主节点故障时，让系统自动恢复可写，并把新地址告诉客户端。把复制延迟、分区期间的写入丢失和客户端重试这几件事想清楚，才算真正用好了哨兵。
