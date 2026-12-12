@@ -198,10 +198,10 @@ sentinel monitor mymaster host.docker.internal 6391 2
 # Redis 节点有密码时，哨兵也要能认证
 sentinel auth-pass mymaster 123456
 
-# 主观下线判定时间，生产通常30秒
-sentinel down-after-milliseconds mymaster 30000
-# 故障转移超时，生产通常180秒
-sentinel failover-timeout mymaster 180000
+# 主观下线判定时间，默认值30秒
+sentinel down-after-milliseconds mymaster 5000
+# 故障转移超时，默认值180秒
+sentinel failover-timeout mymaster 60000
 EOF
 done
 ```
@@ -320,10 +320,10 @@ sentinel monitor mymaster host.docker.internal 6391 2
 # Redis 节点有密码时，哨兵也要能认证
 sentinel auth-pass mymaster 123456
 
-# 主观下线判定时间，生产通常30秒
-sentinel down-after-milliseconds mymaster 30000
-# 故障转移超时，生产通常180秒
-sentinel failover-timeout mymaster 180000
+# 主观下线判定时间，默认值30秒
+sentinel down-after-milliseconds mymaster 5000
+# 故障转移超时，默认值180秒
+sentinel failover-timeout mymaster 60000
 ```
 
 `sentinel-2`、`sentinel-3` 的配置完全一样，只改 `port` 以及`sentinel announce-port`为 `26380`、`26381`。
@@ -704,7 +704,7 @@ docker compose exec redis-6393 \
 docker compose stop redis-6391
 ```
 
-等待大约 35秒（`down-after-milliseconds` 30秒 + 选举和切换时间），日志里会依次出现：
+等待大约 10秒（`down-after-milliseconds` 5秒 + 选举和切换时间），日志里会依次出现：
 
 ```text
 +sdown slave host.docker.internal:6393 host.docker.internal 6393 @ mymaster host.docker.internal 6391
@@ -802,7 +802,7 @@ docker compose exec redis-sentinel-26379 \
   - 如果超时发生在**选举出新主节点之前**（例如所有从节点都不可用或同步进度太落后），集群维持原状（无可用主节点，写请求持续报错）。
   - 如果超时发生在**新主节点已晋升、但剩余从节点切换超时**（例如配置了 `parallel-syncs` 同步太慢，或网络卡顿），**新主节点依然生效并正常提供服务**，但未及时完成切换的从节点会暂时停留在未同步状态，直到 Sentinel 后续的周期性巡检重新下发 `REPLICAOF` 指令将其拉回正轨。
 - **冷却期与重新发起**：
-  - Sentinel 不会立刻无限死循环重试，而是会等待 **`2 \* failover-timeout`**（默认 6 分钟）的冷却时间。
+  - Sentinel 不会立刻无限死循环重试，而是会等待 **`2 * failover-timeout`**（默认 6 分钟）的冷却时间。
   - 如果冷却期过后，原主节点依然处于下线状态，Sentinel 会重新发起新一轮的领头选举和故障转移。
 
 #### 1.13 常见坑
@@ -1094,10 +1094,10 @@ spring:
       database: 0
       # Redis 数据节点的密码
       password: 123456
-      # 命令超时，也是哨兵查询主节点地址的超时
-      timeout: 2s
-      # 建立 TCP 连接的超时
-      connect-timeout: 2s
+      # lettuce默认是10秒
+      connect-timeout: 3s
+      # lettuce默认是1分钟, 需要注意
+      timeout: 5s
 
       sentinel:
         # 必须和 sentinel monitor 里的名字完全一致
@@ -1116,11 +1116,10 @@ spring:
         # read-from: REPLICA_PREFERRED
         pool:
           enabled: true
-          max-active: 8
-          max-idle: 8
-          min-idle: 2
-          max-wait: 1s
-          # min-idle 需要配合淘汰线程才会生效
+          max-active: 20
+          max-idle: 10
+          min-idle: 5
+          max-wait: 3000
           time-between-eviction-runs: 30s
 ```
 
@@ -1135,7 +1134,17 @@ spring:
 | `timeout` | 建议显式设置，避免故障转移期间命令长时间阻塞 |
 | `read-from` | 默认不配置，所有读写都走主节点；配置后启用读写分离和哨兵事件监听 |
 
-`read-from` 的可选值包括 `MASTER`、`MASTER_PREFERRED`、`REPLICA`、`REPLICA_PREFERRED`、`NEAREST`、`ANY`。Spring Boot 会把下划线、大小写做归一化处理，写成 `REPLICA_PREFERRED` 或 `replica-preferred` 都可以。
+`read-from` ：从Spring Boot 3.5.0才支持从application.yml文件中配置
+
+| 配置值（支持短横线或大写） | 别名 / 旧称                 | 读取路由策略说明                                             |
+| -------------------------- | --------------------------- | ------------------------------------------------------------ |
+| **`upstream`**             | `master`（旧称，仍兼容）    | **默认值**。仅从当前主节点（Master）读取，保证强一致性。     |
+| **`upstream-preferred`**   | `master-preferred`          | 优先从主节点读取；仅当主节点不可用时，才降级从从节点读取。   |
+| **`replica`**              | `slave`（已废弃）           | 仅从从节点（Replica）读取；若无可用从节点则读取报错。        |
+| **`replica-preferred`**    | `slave-preferred`（已废弃） | **最常用读写分离策略**。优先从从节点读取；若没有可用的从节点，则回退到主节点读取。 |
+| **`any`**                  | 无                          | 从集群或主从拓扑中的**任意节点**（包括主节点和从节点）读取。 |
+| **`any-replica`**          | 无                          | 从集群或主从拓扑中的**任意从节点**读取。                     |
+| **`lowest-latency`**       | `nearest`（别名）           | 根据拓扑刷新时的延迟统计，从**网络延迟最低的节点**（主或从）读取。 |
 
 #### 3.3 Java 配置
 
