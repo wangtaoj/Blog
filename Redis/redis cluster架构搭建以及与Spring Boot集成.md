@@ -707,7 +707,7 @@ spring:
       # lettuce默认是10秒
       connect-timeout: 3s
       # lettuce默认是1分钟, 需要注意
-      timeout: 3s
+      timeout: 5s
       cluster:
         # 种子节点，至少配置一个，不需要写全
         nodes:
@@ -737,10 +737,10 @@ spring:
       lettuce:
         pool:
           enabled: true
-          max-active: 8
-          max-idle: 8
-          min-idle: 2
-          max-wait: 5s
+          max-active: 20
+          max-idle: 10
+          min-idle: 5
+          max-wait: 3000
           time-between-eviction-runs: 30s
 ```
 
@@ -965,8 +965,6 @@ spring:
 Spring Boot 暴露的刷新配置只有 `adaptive`、`period`、`dynamic-refresh-sources` 三个开关，无法选择具体的触发器，也不能调整自适应刷新的频率限制。需要更细粒度控制时，可以注册一个 `LettuceClientConfigurationBuilderCustomizer`：
 
 ```java
-import io.lettuce.core.SocketOptions;
-import io.lettuce.core.TimeoutOptions;
 import io.lettuce.core.cluster.ClusterClientOptions;
 import io.lettuce.core.cluster.ClusterTopologyRefreshOptions;
 import io.lettuce.core.cluster.ClusterTopologyRefreshOptions.RefreshTrigger;
@@ -1002,14 +1000,16 @@ public class LettuceClusterConfig {
                     .closeStaleConnections(true)
                     .build();
 
-            builder.clientOptions(ClusterClientOptions.builder()
-                    // 这里会覆盖 Boot 通过 spring.data.redis.connect-timeout 生成的 SocketOptions，
-                    // 所以需要把连接超时一并设置回来
-                    .socketOptions(SocketOptions.builder()
-                            .connectTimeout(Duration.ofSeconds(3))
-                            .build())
-                    .timeoutOptions(TimeoutOptions.enabled())
-                    .maxRedirects(3)
+            // customizer 执行时，Boot 已经根据 spring.data.redis.* 生成好了 ClusterClientOptions，
+            // 先取出来，避免从零开始构造
+            ClusterClientOptions current = builder.build().getClientOptions()
+                    .filter(ClusterClientOptions.class::isInstance)
+                    .map(ClusterClientOptions.class::cast)
+                    .orElseGet(ClusterClientOptions::create);
+
+            // mutate 会复制现有配置：connect-timeout 生成的 SocketOptions、timeoutOptions
+            // 以及其它 cluster 参数都会保留，这里只覆盖拓扑刷新
+            builder.clientOptions(current.mutate()
                     .topologyRefreshOptions(refreshOptions)
                     .build());
         };
@@ -1017,9 +1017,7 @@ public class LettuceClusterConfig {
 }
 ```
 
-**注意：** `LettuceClientConfigurationBuilderCustomizer` 在 Boot 设置完 `clientOptions` 之后执行，直接调用 `builder.clientOptions(...)` 会覆盖 Boot 根据 `connect-timeout` 等属性生成的配置。上面的代码手动补回了 `socketOptions` 和 `timeoutOptions`；如果不想重复维护这些配置，也可以直接定义自己的 `RedisConnectionFactory`/`LettuceConnectionFactory` Bean，完全接管客户端创建过程。
-
-`closeStaleConnections` 默认为 `true`，拓扑刷新后会关闭那些已经不在新拓扑中的节点的连接，避免连接泄漏；一般不需要改动。
+**注意：** `LettuceClientConfigurationBuilderCustomizer` 在 Boot 设置完 `clientOptions` 之后执行。如果直接 `builder.clientOptions(ClientOptions.builder()...)` 从零构造，会把 Boot 根据 `connect-timeout` 生成的 `SocketOptions`、`timeoutOptions`，以及集群下由 `spring.data.redis.lettuce.cluster.refresh.*` 生成的拓扑刷新配置全部覆盖掉。上面的写法先用 `builder.build().getClientOptions()` 取出当前配置，再调用它的 `mutate()` 复制一份，只改需要改的项（`ClusterClientOptions.builder(current)` 对集群配置来说效果相同，内部也是走 `mutate()`）。
 
 ##### 4.5 验证拓扑刷新是否生效
 
@@ -1039,7 +1037,134 @@ public class LettuceClusterConfig {
 
 * 模拟故障转移：停掉一个 master，观察日志中是否出现拓扑刷新，以及后续命令是否不再返回 `MOVED`。可以配合前面“验证是否故障转移”的步骤一起做。
 
-#### 5. 推荐配置与小结
+#### 5. TCP keepalive 与 TCP_USER_TIMEOUT 配置
+
+Lettuce 的连接是长连接：共享连接会一直存活，连接池里的连接也会被复用很久。中间如果隔着 NAT、防火墙、负载均衡器，空闲连接可能被静默丢弃，而客户端要等到下一次读写才会发现；某些情况下写出去的数据一直没有 ACK，请求会一直挂到命令超时。TCP 层的两个机制专门处理这类问题：
+
+| 机制 | 作用范围 | 解决的问题 |
+| --- | --- | --- |
+| `SO_KEEPALIVE` + `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT` | 空闲连接 | 连接空闲一段时间后，内核定期发探测包，确认对端还活着 |
+| `TCP_USER_TIMEOUT`（RFC 5482） | 已发送但未被 ACK 的数据 | 数据在指定时间内一直没有被确认，内核直接关闭连接，避免请求无限等待 |
+
+两者的区别：keepalive 只在连接**空闲**时探测；`TCP_USER_TIMEOUT` 针对**有数据在途但收不到 ACK** 的场景，能更快发现半开连接（例如对端机器宕机、网络中断但本端还没收到 FIN/RST）。实际配置时通常一起打开。
+
+和前面的自定义器一样，这里也要用 `mutate` 的方式在 Boot 已有配置上做增量修改：
+
+```java
+import io.lettuce.core.ClientOptions;
+import io.lettuce.core.SocketOptions;
+import org.springframework.boot.autoconfigure.data.redis.LettuceClientConfigurationBuilderCustomizer;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import java.time.Duration;
+
+@Configuration
+public class LettuceTcpOptionsConfig {
+
+    @Bean
+    public LettuceClientConfigurationBuilderCustomizer lettuceTcpOptionsCustomizer() {
+        return builder -> {
+            // 取 Spring Boot已经生成的 ClientOptions（集群下实际是 ClusterClientOptions）
+            ClientOptions current = builder.build().getClientOptions().orElse(null);
+            if (current == null) {
+                return;
+            }
+
+            // 在现有 SocketOptions 上复制，保留 spring.data.redis.connect-timeout 生成的连接超时
+            SocketOptions socketOptions = current.getSocketOptions().mutate()
+                    .keepAlive(SocketOptions.KeepAliveOptions.builder()
+                            // 开启 SO_KEEPALIVE
+                            .enable(true)
+                            // 空闲 30 秒后开始探测（默认 2 小时）
+                            .idle(Duration.ofSeconds(30))
+                            // 探测间隔 10 秒（默认 75 秒）
+                            .interval(Duration.ofSeconds(10))
+                            // 连续 3 次探测无响应则判定连接断开（默认 9 次）
+                            .count(3)
+                            .build())
+                    .tcpUserTimeout(SocketOptions.TcpUserTimeoutOptions.builder()
+                            // 开启 TCP_USER_TIMEOUT
+                            .enable(true)
+                            // 已发送数据 30 秒未被 ACK 就关闭连接（默认 7875 秒）
+                            .tcpUserTimeout(Duration.ofSeconds(30))
+                            .build())
+                    .build();
+
+            // mutate 会复制 ClientOptions 的其余属性（timeoutOptions、拓扑刷新等），只替换 socketOptions
+            builder.clientOptions(current.mutate()
+                    .socketOptions(socketOptions)
+                    .build());
+        };
+    }
+}
+```
+
+注意 `KeepAliveOptions` 和 `TcpUserTimeoutOptions` 都是 `SocketOptions` 的**嵌套类**（`SocketOptions.KeepAliveOptions`、`SocketOptions.TcpUserTimeoutOptions`），不存在 `io.lettuce.core.KeepAliveOptions` 这样的顶层类，导入时别写错。
+
+参数说明：
+
+| 参数 | 对应内核选项 | Lettuce 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `enable(true)` | `SO_KEEPALIVE` | 关闭 | 打开 TCP keepalive |
+| `idle` | `TCP_KEEPIDLE` | 2 小时 | 连接空闲多久后发第一个探测包 |
+| `interval` | `TCP_KEEPINTVL` | 75 秒 | 相邻探测包的间隔 |
+| `count` | `TCP_KEEPCNT` | 9 次 | 连续多少次探测无响应后关闭连接 |
+| `tcpUserTimeout` | `TCP_USER_TIMEOUT` | 7875 秒（默认关闭） | 已发送数据未被 ACK 的最长时间 |
+
+取值没有通用答案，要结合链路上最短的"空闲超时"来定。例如负载均衡器的空闲超时是 60 秒，可以设置 `idle + interval × count = 30 + 10 * 3`，让 keepalive 在 60 秒左右完成判定；`tcpUserTimeout` 取 30 秒，比 keepalive 更早发现"写出去没有回应"的连接。数值过小会在网络抖动时误杀连接，过大则失去意义。
+
+几个注意点：
+
+* 这些是**连接级**的 socket 选项，客户端创建的每一条物理连接（共享连接、阻塞命令的专用连接、集群各节点的连接）都会应用；修改后需要重启应用；
+* **扩展 keepalive 需要平台支持**：`idle`/`interval`/`count` 只在 epoll、io_uring，或 Java 11+ 的 NIO 上生效（macOS 的 kqueue 不支持）。Lettuce 6.x 在不支持时会`ConnectionBuilder`类会打印 `Cannot apply extended TCP keepalive options to channel`的 WARN 日志，不会报错；(日志需要lettuce初始化时才会打印，项目启动时若没有看到则发送一个redis命令再观察)
+* `TCP_USER_TIMEOUT` 只在 epoll 或 io_uring 上生效，即使是高版本JDK的NIO也没有支持，classpath 里需要有 Netty 的 native transport（如 `netty-transport-native-epoll`），否则 Lettuce 会退回 NIO，选项不生效；同时`ConnectionBuilder`类会打印`Cannot apply TCP User Timeout options to channel`的Warn日志。(日志需要lettuce初始化时才会打印，项目启动时若没有看到则发送一个redis命令再观察)
+* 用 `ClientOptions.mutate()` / `SocketOptions.mutate()` 而不是新建 builder，原因和上一节一样：Boot 已经把 `connect-timeout`、`TimeoutOptions` 等写进了 `clientOptions`，从零构造会把它们丢掉。
+
+**版本要求**
+
+* `SocketOptions.KeepAliveOptions`：Lettuce 6.1 起提供。Spring Boot 2.7.18 管理的是 Lettuce 6.1.10.RELEASE，可以直接使用；
+* `SocketOptions.TcpUserTimeoutOptions`：Lettuce **6.2.7** 才引入（该类的 builder 方法标注 `@since 6.2.7`）。Spring Boot 2.7.18 自带的 6.1.10 里没有这个类，必须手动升级 Lettuce：
+
+```xml
+<properties>
+    <!-- 覆盖 Spring Boot 2.7.18 默认的 6.1.10.RELEASE -->
+    <lettuce.version>6.3.2.RELEASE</lettuce.version>
+</properties>
+```
+
+Spring Boot 3.x 的情况：3.0.13、3.1.12 管理的是 6.2.7（刚好可用），3.2 起是 6.3.x，也能直接使用。升级 Lettuce 后建议对连接、命令超时、拓扑刷新做一轮回归。
+
+**相关依赖**
+
+`netty-transport-native-epoll` **只支持 Linux**，不支持 Windows 和 macOS
+
+```xml
+<!-- linux x86-64 -->
+<dependency>
+    <groupId>io.netty</groupId>
+    <artifactId>netty-transport-native-epoll</artifactId>
+    <classifier>linux-x86_64</classifier>
+</dependency>
+
+<!-- linux aarch_64 -->
+<dependency>
+    <groupId>io.netty</groupId>
+    <artifactId>netty-transport-native-epoll</artifactId>
+    <classifier>linux-aarch_64</classifier>
+</dependency>
+```
+
+验证是否生效：最直接的方式是看启动日志，Transport 不支持时会打印：
+
+```text
+Cannot apply TCP User Timeout options to channel type ...
+Cannot apply extended TCP keepalive options to channel type ...
+```
+
+没有这两条 WARN，并且连接建立在 epoll/io_uring 上，说明选项已经应用。Linux 上还可以用 `ss -tio` 查看已建立连接的定时器信息，确认 keepalive 已打开。
+
+#### 6. 推荐配置与小结
 
 生产环境可以先用这样一套配置：
 
@@ -1048,8 +1173,8 @@ spring:
   data:
     redis:
       client-type: lettuce
-      connect-timeout: 3s
-      timeout: 3s
+      connect-timeout: 3000
+      timeout: 5000
       cluster:
         nodes:
           - host.docker.internal:6381
@@ -1059,10 +1184,10 @@ spring:
       lettuce:
         pool:
           enabled: true
-          max-active: 8
-          max-idle: 8
-          min-idle: 2
-          max-wait: 500ms
+          max-active: 20
+          max-idle: 10
+          min-idle: 5
+          max-wait: 3000
           time-between-eviction-runs: 30s
         cluster:
           refresh:
@@ -1079,3 +1204,4 @@ spring:
 * **连接池只对需要独占连接的操作生效**（阻塞命令、事务、pipeline、订阅），普通命令走共享连接、不经过池；决定 `max-active` 下限的是并发阻塞操作数，而不是普通命令的 QPS；
 * **`max-wait` 要设置正数**，避免池耗尽时请求无限阻塞；
 * **`max-redirects` 不宜过大**，3~5 次足够；频繁重定向说明拓扑或集群本身有问题，应该通过监控和日志排查，而不是靠加大重试次数掩盖。
+* **长连接场景建议开启 TCP keepalive 与 `TCP_USER_TIMEOUT`**：前者探测空闲连接是否存活，后者限制未确认数据的等待时间；`TcpUserTimeoutOptions` 需要 Lettuce 6.2.7+（Boot 2.7.18 需手动升级），且仅在 epoll/io_uring 上生效。
